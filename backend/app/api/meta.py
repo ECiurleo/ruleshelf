@@ -41,6 +41,7 @@ EDITABLE_SETTINGS = {
     "auto_ocr",
     "ocr_language",
     "ocr_cpu",
+    "ocr_engine",
 }
 
 # Kept for older config snapshots that may still contain the removed fields.
@@ -93,6 +94,7 @@ class SettingsUpdate(BaseModel):
     auto_ocr: bool | None = None
     ocr_language: str | None = Field(default=None, max_length=64)
     ocr_cpu: Literal["low", "medium", "high"] | None = None
+    ocr_engine: Literal["tesseract", "paddle"] | None = None
 
     @field_validator("ocr_language")
     @classmethod
@@ -156,6 +158,7 @@ def _settings_payload(conn: sqlite3.Connection) -> dict:
             "auto_ocr": stored.get("auto_ocr", "1") != "0",
             "ocr_language": stored.get("ocr_language", "eng") or "eng",
             "ocr_cpu": stored.get("ocr_cpu", "medium") or "medium",
+            "ocr_engine": stored.get("ocr_engine", "tesseract") or "tesseract",
             "ocr_available": ocr_available(),
             "ocr_languages": ocr_languages(),
         },

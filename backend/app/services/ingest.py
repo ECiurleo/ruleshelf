@@ -107,6 +107,7 @@ def ingest_document(document_id: str) -> None:
             return
         language = get_setting(conn, "ocr_language", DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE
         effort = get_setting(conn, "ocr_cpu", "medium") or "medium"
+        engine = get_setting(conn, "ocr_engine", "tesseract") or "tesseract"
         conn.execute(
             "UPDATE documents SET status = 'processing', error = NULL WHERE id = ?",
             (document_id,),
@@ -142,6 +143,7 @@ def ingest_document(document_id: str) -> None:
                     doc["original_filename"],
                     language,
                     effort,
+                    engine,
                     on_start=mark_ocr_started,
                 )
             )

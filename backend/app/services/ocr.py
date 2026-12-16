@@ -59,6 +59,10 @@ OCR_EXTENSIONS = {
 # *within* the document instead of running several documents at once.
 _OCR_LOCK = threading.Lock()
 
+# PaddleOCR pipeline is heavy to initialise; share one instance per process.
+_PADDLE: dict = {}
+_PADDLE_LOCK = threading.Lock()
+
 
 @lru_cache(maxsize=1)
 def ocr_available() -> bool:
@@ -231,26 +235,106 @@ def _ocr_image(path: str | Path, language: str, dpi: int) -> list[ExtractedPage]
         source.close()
 
 
+def _paddle_engine():
+    """Return the shared PaddleOCR pipeline (models loaded once)."""
+    with _PADDLE_LOCK:
+        if "ocr" not in _PADDLE:
+            try:
+                from paddleocr import PaddleOCR
+            except ImportError as exc:  # pragma: no cover - guarded by paddle_available
+                raise ExtractionError("PaddleOCR is not installed in this build.") from exc
+            _PADDLE["ocr"] = PaddleOCR(
+                lang="en",
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+            )
+        return _PADDLE["ocr"]
+
+
+def paddle_available() -> bool:
+    try:
+        import paddleocr  # noqa: F401
+    except ImportError:  # pragma: no cover - env specific
+        return False
+    return True
+
+
+def _paddle_text(image_path: str | Path) -> str:
+    ocr = _paddle_engine()
+    results = ocr.predict(str(image_path))
+    if not results:
+        return ""
+    page = results[0]
+    texts = page["rec_texts"] if isinstance(page, dict) else []
+    return "\n".join(texts)
+
+
+def _paddle_pdf(path: str | Path, dpi: int) -> list[ExtractedPage]:
+    fitz = _fitz()
+    doc = fitz.open(str(path))
+    try:
+        texts: list[str] = []
+        scale = dpi / 72.0
+        with tempfile.TemporaryDirectory(prefix="ruleshelf-ocr-") as temporary:
+            directory = Path(temporary)
+            for index in range(doc.page_count):
+                page = doc[index]
+                pixmap = page.get_pixmap(
+                    matrix=fitz.Matrix(scale, scale),
+                    alpha=False,
+                    colorspace=fitz.csRGB,
+                )
+                image = directory / f"page-{index + 1:04d}.png"
+                pixmap.save(str(image))
+                texts.append(_paddle_text(image))
+    finally:
+        doc.close()
+    return [ExtractedPage(number=index + 1, text=text) for index, text in enumerate(texts)]
+
+
+def _paddle_image(path: str | Path) -> list[ExtractedPage]:
+    return [ExtractedPage(number=1, text=_paddle_text(path))]
+
+
 def ocr_file(
     path: str | Path,
     original_filename: str | None = None,
     language: str = DEFAULT_LANGUAGE,
     effort: str = "medium",
+    engine: str = "tesseract",
     on_start: Callable[[], None] | None = None,
 ) -> list[ExtractedPage]:
     """Return OCR text for a PDF or image, one ExtractedPage per page.
 
-    ``on_start`` runs once the server-wide OCR lock has been acquired, so the
-    caller can mark the document as actually running rather than queued.
+    ``engine`` selects "tesseract" (fast, line-based) or "paddle" (slower,
+    deep-learning OCR). ``on_start`` runs once the server-wide OCR lock has been
+    acquired, so the caller can mark the document as actually running.
     """
-    if not ocr_available():
-        raise ExtractionError(
-            "OCR is not available in this build. Install Tesseract and restart."
-        )
     name = original_filename or str(path)
     suffix = Path(name).suffix.lower()
     lang = normalise_language(language)
     settings = OCR_EFFORT[normalise_effort(effort)]
+
+    if engine == "paddle":
+        if not paddle_available():
+            raise ExtractionError("PaddleOCR is not available in this build.")
+        try:
+            with _OCR_LOCK:
+                if on_start is not None:
+                    on_start()
+                if suffix == ".pdf":
+                    return _paddle_pdf(path, settings["dpi"])
+                return _paddle_image(path)
+        except ExtractionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - rendering/inference raise many types
+            raise ExtractionError(f"OCR failed (paddle): {exc}.") from exc
+
+    if not ocr_available():
+        raise ExtractionError(
+            "OCR is not available in this build. Install Tesseract and restart."
+        )
     try:
         with _OCR_LOCK:
             if on_start is not None:
