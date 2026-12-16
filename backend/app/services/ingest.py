@@ -316,10 +316,12 @@ def _update_job(
 
 
 def _run_embed_job(job_id: str, game_id: str | None, force: bool) -> None:
+    from app.db import get_setting
     from app.services.embeddings import embed_chunks, pending_chunks, resolve_embedding
 
     with db() as conn:
         provider, model = resolve_embedding(conn)
+        budget = int(get_setting(conn, "embedding_budget") or 0)
         if force:
             if game_id:
                 conn.execute(
@@ -342,22 +344,40 @@ def _run_embed_job(job_id: str, game_id: str | None, force: bool) -> None:
         )
         return
 
-    _update_job(job_id, status="running", message=f"Embedding 0 of {total} chunks")
+    # Rate limit: cap chunks per run so a large library can be embedded over
+    # multiple days within a daily API budget (e.g. a free-tier neuron cap).
+    remaining = 0
+    limited = False
+    if budget > 0 and total > budget:
+        chunks = chunks[:budget]
+        remaining = total - budget
+        limited = True
+
+    run_total = len(chunks)
+    _update_job(job_id, status="running", message=f"Embedding 0 of {run_total} chunks")
 
     def progress(done: int, _total: int) -> None:
         _update_job(
             job_id,
-            progress=done / total,
-            message=f"Embedding {done} of {total} chunks",
+            progress=done / run_total,
+            message=f"Embedding {done} of {run_total} chunks",
         )
 
     with db() as conn:
         embedded = embed_chunks(conn, chunks, provider, model, progress=progress)
 
+    if limited:
+        message = (
+            f"Embedded {embedded} chunks with {model}. Budget reached ({budget}/run) — "
+            f"{remaining} chunks remain. Run 'Build embeddings' again to continue."
+        )
+    else:
+        message = f"Embedded {embedded} chunks with {model}."
+
     _update_job(
         job_id,
         status="done",
         progress=1.0,
-        message=f"Embedded {embedded} chunks with {model}.",
-        result={"embedded": embedded, "model": model},
+        message=message,
+        result={"embedded": embedded, "remaining": remaining, "model": model},
     )

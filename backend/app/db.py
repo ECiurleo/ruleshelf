@@ -157,6 +157,7 @@ DEFAULT_SETTINGS = {
     "default_chat_model": "",
     "embedding_provider": "",
     "embedding_model": "",
+    "embedding_budget": "0",
     "rag_top_k": "10",
     "rag_temperature": "0.1",
     "auto_ocr": "1",
